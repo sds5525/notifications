@@ -12,13 +12,15 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # ---------------- SETTINGS: change these to suit you ----------------
 
-# Most you are willing to PAY for an internship, in rupees.
-# On this portal "Paid" means the student pays. 0 = free or stipend only.
-MAX_FEE = 0
+# Internships you have to PAY for ("Paid" on this portal) come in their own
+# message, separate from the free and stipend ones.
+# None = show all of them, 10000 = only those up to Rs 10,000, 0 = no paid message.
+MAX_FEE = 4000
 
 # The title must contain one of these. Use [] to be alerted about every field.
 KEYWORDS = [
@@ -102,6 +104,15 @@ def city_of(row):
     return (row.get("city") or {}).get("name") or ""
 
 
+def can_apply(row):
+    """False if the company is under scrutiny or closed, or the deadline is over."""
+    company = row.get("company") or {}
+    if company.get("is_under_scrutiny") or company.get("is_application_enabled") is False:
+        return False
+    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
+    return not row.get("deadline") or str(row["deadline"])[:10] >= today
+
+
 def matches_field(row):
     title = row.get("title") or ""
     if has_word(title, EXCLUDE) or (KEYWORDS and not has_word(title, KEYWORDS)):
@@ -136,19 +147,17 @@ def describe(rows):
     ]
     if row.get("total_positions"):
         lines.append(esc(f"Positions: {row['total_positions']}"))
-    if company.get("is_under_scrutiny"):
-        lines.append("⚠️ Portal marks this company as under scrutiny")
     return "\n".join(lines)
 
 
-def build_messages(heading, rows, footer=""):
+def build_messages(heading, rows):
     groups = {}
     for row in sorted(rows, key=lambda r: (not r.get("stipend"), -r["id"])):
         key = ((row.get("company") or {}).get("name"), row.get("title"),
                row.get("fee"), row.get("stipend"))
         groups.setdefault(key, []).append(row)
     messages, current = [], heading
-    for part in [describe(g) for g in groups.values()] + ([footer] if footer else []):
+    for part in map(describe, groups.values()):
         if len(current) + len(part) > 3800:  # Telegram's limit is 4096
             messages.append(current)
             current = part
@@ -157,18 +166,39 @@ def build_messages(heading, rows, footer=""):
     return messages + [current]
 
 
-def send(text):
-    token, chat = os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"]
+def send_to(chat, text):
+    """Send to one chat. Returns an error description, or None if it worked."""
     data = urllib.parse.urlencode({
         "chat_id": chat, "text": text, "parse_mode": "HTML",
         "disable_web_page_preview": "true",
     }).encode()
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    try:
-        urllib.request.urlopen(url, data=data, timeout=30).close()
-    except urllib.error.HTTPError as error:
-        reason = error.read().decode(errors="replace")
-        raise RuntimeError(f"Telegram refused the message: {reason}") from None
+    url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage"
+    for attempt in range(2):
+        try:
+            urllib.request.urlopen(url, data=data, timeout=30).close()
+            return None
+        except urllib.error.HTTPError as error:
+            problem = error.read().decode(errors="replace")
+        except OSError as error:
+            problem = repr(error)
+        if attempt == 0:
+            time.sleep(5)
+    return problem
+
+
+def send(text):
+    """Send to everyone in TELEGRAM_CHAT_ID (IDs separated by commas)."""
+    chats = [c.strip() for c in os.environ["TELEGRAM_CHAT_ID"].split(",") if c.strip()]
+    problems = []
+    for number, chat in enumerate(chats, 1):
+        problem = send_to(chat, text)
+        if problem:
+            # Position only, not the ID: logs of a public repository are public.
+            problems.append(f"Telegram failed for chat ID number {number}: {problem}")
+    if len(problems) == len(chats):
+        raise RuntimeError("; ".join(problems) or "TELEGRAM_CHAT_ID has no IDs in it")
+    for problem in problems:
+        print(f"::warning::{problem}")
     time.sleep(1)
 
 
@@ -180,26 +210,27 @@ def main():
     state = json.loads(STATE.read_text()) if STATE.exists() else None
     now = int(time.time())
     full = state is None or now - state["last_full"] >= FULL_SCAN_EVERY
-    listings = fetch(full)
+    # Listings you can't apply to are not remembered, so if a company is
+    # cleared later you still get the alert then.
+    listings = {id_: row for id_, row in fetch(full).items() if can_apply(row)}
     seen = set(state["seen"]) if state else set()
     new = [row for id_, row in listings.items() if id_ not in seen]
     in_field = [row for row in new if matches_field(row)]
-    wanted = [row for row in in_field if fee_of(row) <= MAX_FEE]
-    over_fee = len(in_field) - len(wanted)
+    free = [row for row in in_field if fee_of(row) == 0]
+    paid = [row for row in in_field
+            if fee_of(row) > 0 and (MAX_FEE is None or fee_of(row) <= MAX_FEE)]
 
-    if state is None:
-        # First run: confirm it works and show the newest matches, not all of them.
-        newest = sorted(wanted, key=lambda r: -r["id"])[:10]
-        messages = build_messages(
-            f"✅ <b>VTU alerts are on.</b>\n{len(listings)} listings are open now and "
-            f"{len(wanted)} match your filters. The newest {len(newest)}:", newest)
-    elif wanted:
-        footer = f"{over_fee} more in your field charge above your fee limit." if over_fee else ""
-        messages = build_messages(
-            f"🚨 <b>{len(wanted)} new VTU internship{'s' if len(wanted) > 1 else ''}</b>",
-            wanted, footer)
-    else:
-        messages = []
+    messages = []
+    for rows, icon, kind in ((free, "🟢", "free / stipend"), (paid, "💰", "paid (you pay a fee)")):
+        if state is None:
+            # First run: show only the newest matches, not all of them.
+            newest = sorted(rows, key=lambda r: -r["id"])[:10]
+            if newest or kind.startswith("free"):
+                messages += build_messages(
+                    f"✅ <b>VTU alerts are on: {kind}</b>\n{len(rows)} open now match "
+                    f"your filters. The newest {len(newest)}:", newest)
+        elif rows:
+            messages += build_messages(f"{icon} <b>{len(rows)} new: {kind}</b>", rows)
 
     for message in messages:
         send(message)
@@ -211,7 +242,7 @@ def main():
             "seen": sorted(seen | set(listings)),
         }))
     print(f"{'Full' if full else 'Quick'} scan: {len(listings)} read, {len(new)} new, "
-          f"{len(wanted)} alerted, {over_fee} over the fee limit.")
+          f"{len(free)} free/stipend and {len(paid)} paid matches.")
 
 
 if __name__ == "__main__":
