@@ -1,0 +1,38 @@
+name: VTU internship alerts
+
+on:
+  schedule:
+    # Every 15 minutes, off the hour because GitHub is busiest at :00
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch: # adds a "Run workflow" button
+
+permissions:
+  contents: write # to save seen.json
+
+concurrency:
+  group: vtu-alerts
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the portal
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 vtu_alert.py
+
+      - name: Remember what was seen
+        run: |
+          git add seen.json
+          if ! git diff --cached --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Update seen listings"
+            git pull --rebase
+            git push
+          fi
